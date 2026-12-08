@@ -340,6 +340,7 @@ select.inp{appearance:auto}
 "use strict";
 /* Versionen: neueste zuerst. Bei jeder Änderung oben einen Eintrag ergänzen. */
 var VERSIONS=[
+  ["2.2","2026-12-08",["Fehler „Keine Antwort erhalten“ behoben: Claude bekommt mehr Platz zum Nachdenken und antwortet dann sicher"]],
   ["2.1","2026-12-07",["KI über Claude statt Gemini: eigener Claude-API-Schlüssel unter ⚙ Einstellungen"]],
   ["2.0","2026-12-06",["Eigenständige Version für GitHub Pages","KI mit eigenem Schlüssel: Text und Fotos","Daten liegen nur auf diesem Gerät","Sicherung speichern und einspielen unter ⚙ Einstellungen"]],
   ["1.10","2026-10-23",["Anleitung, wenn Fotos in der Ansicht nicht gehen"]],
@@ -579,16 +580,34 @@ var AI={
       var content=[];
       if(opts.images){var img=opts.images;content.push({type:"image",source:{type:"base64",media_type:img.type||"image/jpeg",data:await blobToB64(img)}});}
       content.push({type:"text",text:prompt+"\nGib ausschließlich das JSON aus, ohne Erklärung davor oder danach."});
-      function body(model){return JSON.stringify({model:model,max_tokens:2048,messages:[{role:"user",content:content}]});}
-      var model=await pickModel(ctl.signal),res,post={method:"POST",headers:{"content-type":"application/json"}};
-      try{res=await apiFetch("messages",Object.assign({body:body(model)},post),ctl.signal);}
+      /* Das Modell denkt evtl. zuerst nach; Denk-Tokens zählen zu max_tokens. Daher großzügige Grenze und niedrige Denkstufe. */
+      var useEffort=lsGet("tagesteller.noEffort")!=="1";
+      function body(model,maxTok){
+        var b={model:model,max_tokens:maxTok,messages:[{role:"user",content:content}]};
+        if(useEffort)b.output_config={effort:"low"};
+        return JSON.stringify(b);
+      }
+      var post={method:"POST",headers:{"content-type":"application/json"}};
+      async function send(model,maxTok){
+        try{return await apiFetch("messages",Object.assign({body:body(model,maxTok)},post),ctl.signal);}
+        catch(e){
+          /* falls das Modell die Denkstufe nicht kennt: ohne sie wiederholen */
+          if(useEffort&&e.code==="bad_request"&&/effort|output_config/i.test(e.detail)){useEffort=false;lsSet("tagesteller.noEffort","1");return send(model,maxTok);}
+          throw e;
+        }
+      }
+      var model=await pickModel(ctl.signal),res;
+      try{res=await send(model,8000);}
       catch(e){
         if(e.code!=="model_missing")throw e;
         model=await pickModel(ctl.signal,true);
-        res=await apiFetch("messages",Object.assign({body:body(model)},post),ctl.signal);
+        res=await send(model,8000);
       }
+      function textOf(r){return (r&&r.content||[]).filter(function(p){return p.type==="text";}).map(function(p){return p.text;}).join("");}
       if(res&&res.stop_reason==="refusal")throw kiError("refused");
-      var text=(res&&res.content||[]).filter(function(p){return p.type==="text";}).map(function(p){return p.text;}).join("");
+      var text=textOf(res);
+      /* nur Nachdenken, keine Antwort: einmal mit mehr Platz wiederholen */
+      if(!text&&res&&res.stop_reason==="max_tokens"){res=await send(model,16000);text=textOf(res);}
       if(!text)throw kiError("empty_completion",res&&res.stop_reason);
       return parseJsonText(text);
     }finally{clearTimeout(to);}
